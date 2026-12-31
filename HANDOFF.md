@@ -1,15 +1,18 @@
-# bd-pty Architecture & Handoff
+# bd-pty · handoff
 
-## Ownership Boundary
+Updated 2026-12-31.
 
-- `src/unix_pty.rs`: narrow audited `unsafe` module for `posix_openpt`,
-  `grantpt`, `unlockpt`, `ptsname`, `setsid`, `TIOCSCTTY`, `TIOCSWINSZ`,
-  `tcgetpgrp`, and `killpg`.
-- `src/shell.rs`: `ShellProfile` resolution without modifying user shell configs.
-- `src/lib.rs` (`#![deny(unsafe_code)]`): safe `PtySession`, `PtyWriter`,
-  `PtyReader`, `PtySize`, `SessionConfig`, `ExitStatus`.
+## True now
 
-## Teardown Guarantee
+- Starts shells or literal commands on a PTY, resizes them, reports exit status
+  and names the foreground group.
+- Ending a session signals only its own process group and reaps it.
+- Used by bd-terminal-view and Ember.
 
-`PtySession::terminate()` and `Drop` signal only the session's own child
-process group (`-pid`), never unrelated processes, and reap the child cleanly.
+## Broken or untested
+
+- Tested on Linux only.
+
+## Next
+
+- Nothing planned. Change it when a consumer needs to.
