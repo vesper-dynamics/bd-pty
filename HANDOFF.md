@@ -6,6 +6,9 @@ Updated 2027-01-02.
 
 - Starts shells or literal commands on a PTY, resizes them, reports exit status
   and names the foreground group.
+- Input is queued without waiting. Ctrl+C passes a large paste that the program
+  has not read.
+- A dropped session ends its reader even while a background job holds the terminal.
 - Ending a session signals only its own process group; a background thread reaps it.
 - Used by bd-terminal-view and Ember.
 

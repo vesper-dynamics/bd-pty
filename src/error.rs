@@ -15,6 +15,8 @@ pub enum Error {
         /// Program that was requested.
         program: PathBuf,
     },
+    /// The child is not reading, and too much input already waits for it.
+    InputFull,
     /// The system refused a PTY or process operation.
     Io {
         /// What was being attempted.
@@ -38,6 +40,7 @@ impl fmt::Display for Error {
             Self::Denied { program } => {
                 write!(f, "{} may not be executed", program.display())
             }
+            Self::InputFull => f.write_str("the program is not reading its input"),
             Self::Io { action, source } => write!(f, "could not {action}: {source}"),
         }
     }
@@ -47,7 +50,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::NotFound { .. } | Self::Denied { .. } => None,
+            Self::NotFound { .. } | Self::Denied { .. } | Self::InputFull => None,
         }
     }
 }

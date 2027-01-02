@@ -4,11 +4,17 @@
 
 use crate::PtySize;
 use rustix::{
-    fd::{AsFd, AsRawFd, OwnedFd},
-    fs::{Mode, OFlags, open},
+    event::{PollFd, PollFlags, Timespec, poll},
+    fd::{AsRawFd, OwnedFd},
+    fs::{Mode, OFlags, fcntl_getfl, fcntl_setfl, open},
+    io::Errno,
+    pipe::{PipeFlags, pipe_with},
     process::{Pid, WaitOptions, waitpid},
-    pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
-    termios::{Winsize, tcgetpgrp, tcsetwinsize},
+    pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, ptsname, unlockpt},
+    termios::{
+        LocalModes, QueueSelector, SpecialCodeIndex, Winsize, tcflush, tcgetattr, tcgetpgrp,
+        tcsetwinsize,
+    },
 };
 use std::{
     fs::File,
@@ -17,6 +23,7 @@ use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
     thread,
+    time::Duration,
 };
 
 /// Allocate a paired PTY controller (`master`) and peer (`slave`) file descriptor
@@ -39,6 +46,8 @@ pub(crate) fn open_pty_pair(size: PtySize) -> io::Result<(OwnedFd, OwnedFd)> {
     )
     .map_err(io::Error::from)?;
     set_winsize(&master, size)?;
+    // Shared by every duplicate. The child has a description of its own.
+    fcntl_setfl(&master, fcntl_getfl(&master)? | OFlags::NONBLOCK)?;
     Ok((master, slave))
 }
 
@@ -77,12 +86,11 @@ pub(crate) fn reap_in_background(pid: u32) {
     // Without a thread the child stays a zombie until this process exits.
     let _ = thread::Builder::new()
         .name("bd-pty-reaper".into())
-        .spawn(move || {
-            while matches!(
-                waitpid(Some(pid), WaitOptions::empty()),
-                Err(rustix::io::Errno::INTR)
-            ) {}
-        });
+        .spawn(
+            move || {
+                while matches!(waitpid(Some(pid), WaitOptions::empty()), Err(Errno::INTR)) {}
+            },
+        );
 }
 
 /// Spawn `cmd` wired to `slave` as its controlling terminal in a fresh session (`setsid`).
@@ -116,7 +124,86 @@ pub(crate) fn spawn_in_pty(mut cmd: Command, slave: OwnedFd) -> io::Result<Child
     Ok(child)
 }
 
-/// Duplicate a PTY controller fd into an independent `File` handle for concurrent reader/writer threads.
-pub(crate) fn clone_master_file(master: &OwnedFd) -> io::Result<File> {
-    Ok(File::from(master.as_fd().try_clone_to_owned()?))
+/// A pair that reports the end of a session: the first becomes ready once the
+/// second is closed. Neither reaches the child.
+pub(crate) fn close_signal() -> io::Result<(OwnedFd, OwnedFd)> {
+    Ok(pipe_with(PipeFlags::CLOEXEC)?)
+}
+
+/// Read output, waiting for it until the session or the child side is closed.
+pub(crate) fn read_open(master: &OwnedFd, closed: &OwnedFd, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        if !wait(master, PollFlags::IN, closed, None)? {
+            return Ok(0);
+        }
+        match rustix::io::read(master, &mut *buf) {
+            Err(Errno::AGAIN | Errno::INTR) => {}
+            // Linux PTY masters return EIO when the last slave fd closes (clean EOF).
+            Err(Errno::IO) => return Ok(0),
+            result => return Ok(result?),
+        }
+    }
+}
+
+/// Write without waiting. Zero means that the terminal takes nothing now.
+pub(crate) fn write_some(master: &OwnedFd, bytes: &[u8]) -> io::Result<usize> {
+    match rustix::io::write(master, bytes) {
+        Err(Errno::AGAIN | Errno::INTR) => Ok(0),
+        result => Ok(result?),
+    }
+}
+
+/// Wait until the terminal may take input or `limit` passed. False once the
+/// session has ended.
+pub(crate) fn wait_writable(master: &OwnedFd, closed: &OwnedFd, limit: Duration) -> bool {
+    wait(master, PollFlags::OUT, closed, Some(limit)).unwrap_or(false)
+}
+
+fn wait(
+    master: &OwnedFd,
+    flags: PollFlags,
+    closed: &OwnedFd,
+    limit: Option<Duration>,
+) -> io::Result<bool> {
+    let limit = limit.map(|limit| Timespec {
+        tv_sec: limit.as_secs().try_into().unwrap_or(i64::MAX),
+        tv_nsec: limit.subsec_nanos().into(),
+    });
+    let mut fds = [
+        PollFd::new(closed, PollFlags::IN),
+        PollFd::new(master, flags),
+    ];
+    match poll(&mut fds, limit.as_ref()) {
+        Err(Errno::INTR) => Ok(true),
+        result => {
+            result?;
+            Ok(fds[0].revents().is_empty())
+        }
+    }
+}
+
+/// Whether the terminal turns this byte into a signal now, and if so whether the
+/// kernel then discards unread input.
+pub(crate) fn signal_key(master: &OwnedFd, byte: u8) -> Option<bool> {
+    let modes = tcgetattr(master).ok()?;
+    let keys = [
+        SpecialCodeIndex::VINTR,
+        SpecialCodeIndex::VQUIT,
+        SpecialCodeIndex::VSUSP,
+    ];
+    // Zero marks a key that is turned off.
+    let signals = modes.local_modes.contains(LocalModes::ISIG)
+        && byte != 0
+        && keys.iter().any(|key| modes.special_codes[*key] == byte);
+    signals.then(|| !modes.local_modes.contains(LocalModes::NOFLSH))
+}
+
+/// Discard input the child has not read.
+///
+/// Only the child's side reaches the line buffer. While that is full, the kernel
+/// does not even look at a Ctrl+C behind it.
+pub(crate) fn discard_input(master: &OwnedFd) -> io::Result<()> {
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+    let child = ioctl_tiocgptpeer(master, flags)?;
+    Ok(tcflush(&child, QueueSelector::IFlush)?)
 }

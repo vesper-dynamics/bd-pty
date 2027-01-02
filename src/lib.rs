@@ -5,21 +5,23 @@
 //! clean process-group teardown without any GUI dependency.
 #![deny(unsafe_code)]
 
+mod environment;
 mod error;
+mod input;
 mod shell;
 mod unix_pty;
 
 pub use error::Error;
+pub use input::PtyWriter;
 use rustix::fd::OwnedFd;
 pub use shell::ShellProfile;
 use std::{
     ffi::OsString,
-    fs::File,
-    io::{self, Read, Write},
+    io::{self, Read},
     os::unix::process::ExitStatusExt,
     path::PathBuf,
     process::{Child, Command},
-    sync::{Arc, Mutex, PoisonError},
+    sync::Arc,
 };
 
 /// Terminal grid and pixel dimensions passed to `TIOCSWINSZ`.
@@ -54,7 +56,8 @@ pub struct PtyConfig {
     /// Starting directory. The child inherits the caller's directory when this
     /// is unset or is not an existing directory.
     pub working_directory: Option<PathBuf>,
-    /// Extra environment variables to set in the child process.
+    /// Variables to set in the child, which otherwise inherits the caller's
+    /// except for those that describe the caller's own terminal.
     pub env: Vec<(OsString, OsString)>,
     /// `TERM` advertised to the child (defaults to `xterm-256color`).
     pub term: String,
@@ -90,39 +93,18 @@ impl ExitStatus {
     }
 }
 
-/// Cloneable writer handle for sending keyboard/paste/protocol bytes to the PTY.
-#[derive(Clone)]
-pub struct PtyWriter {
-    file: Arc<Mutex<File>>,
-}
-
-impl PtyWriter {
-    /// Write all bytes to the PTY controller fd. Concurrent writes do not interleave.
-    pub fn write_all(&self, bytes: &[u8]) -> io::Result<()> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let mut guard = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.write_all(bytes)?;
-        guard.flush()
-    }
-}
-
 /// Blocking reader handle owned by a background I/O thread.
 ///
-/// Reading returns `Ok(0)` once the child side of the PTY has closed.
+/// Reading returns `Ok(0)` once the child side of the PTY has closed, or the
+/// [`PtySession`] was dropped. Something the child left behind cannot keep it open.
 pub struct PtyReader {
-    file: File,
+    master: OwnedFd,
+    closed: Arc<OwnedFd>,
 }
 
 impl Read for PtyReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self.file.read(buf) {
-            Ok(n) => Ok(n),
-            // Linux PTY masters return EIO when the last slave fd closes (clean EOF).
-            Err(e) if e.raw_os_error() == Some(libc::EIO) => Ok(0),
-            Err(e) => Err(e),
-        }
+        unix_pty::read_open(&self.master, &self.closed, buf)
     }
 }
 
@@ -138,6 +120,8 @@ pub struct PtySession {
     size: PtySize,
     exited: Option<ExitStatus>,
     command_label: String,
+    /// Closing this ends the reader and the input thread.
+    _open: OwnedFd,
 }
 
 impl PtySession {
@@ -149,10 +133,14 @@ impl PtySession {
             unix_pty::open_pty_pair(config.size).map_err(Error::io("open a PTY"))?;
 
         // Duplicate every handle first, so nothing can fail once the child exists.
-        let reader_file =
-            unix_pty::clone_master_file(&master).map_err(Error::io("open a PTY reader"))?;
-        let writer_file =
-            unix_pty::clone_master_file(&master).map_err(Error::io("open a PTY writer"))?;
+        let duplicate = || master.try_clone().map_err(Error::io("open a PTY"));
+        let (closed, open) = unix_pty::close_signal().map_err(Error::io("open a PTY"))?;
+        let closed = Arc::new(closed);
+        let writer = PtyWriter::new(duplicate()?, Arc::clone(&closed));
+        let reader = PtyReader {
+            master: duplicate()?,
+            closed,
+        };
 
         let mut cmd = Command::new(&resolved.program);
         cmd.args(&resolved.args);
@@ -161,6 +149,7 @@ impl PtySession {
         {
             cmd.current_dir(directory);
         }
+        environment::forget_outer_terminal(&mut cmd);
         cmd.env("TERM", &config.term);
         cmd.env("COLORTERM", "truecolor");
         for (k, v) in &config.env {
@@ -182,16 +171,15 @@ impl PtySession {
 
         let session = Self {
             master,
-            writer: PtyWriter {
-                file: Arc::new(Mutex::new(writer_file)),
-            },
+            writer,
             child,
             pgid,
             size: config.size,
             exited: None,
             command_label: resolved.label,
+            _open: open,
         };
-        Ok((session, PtyReader { file: reader_file }))
+        Ok((session, reader))
     }
 
     /// Clone a thread-safe writer for sending input bytes to the PTY.
@@ -199,9 +187,12 @@ impl PtySession {
         self.writer.clone()
     }
 
-    /// Write bytes directly to the PTY.
-    pub fn write_all(&self, bytes: &[u8]) -> io::Result<()> {
-        self.writer.write_all(bytes)
+    /// Send input to the child. See [`PtyWriter::write`].
+    ///
+    /// # Errors
+    /// See [`PtyWriter::write`].
+    pub fn write(&self, bytes: &[u8]) -> Result<(), Error> {
+        self.writer.write(bytes)
     }
 
     /// Resize the PTY and notify the foreground process group via `TIOCSWINSZ`.
@@ -270,7 +261,8 @@ impl PtySession {
         unix_pty::signal_process_group(self.pgid, sig);
     }
 
-    /// Gracefully terminate this session's process group (`SIGHUP`, then `SIGTERM`).
+    /// Gracefully terminate this session's process group (`SIGHUP`, then `SIGTERM`),
+    /// also if it is stopped.
     /// Never signals unrelated processes.
     pub fn terminate(&mut self) {
         if self.try_wait().ok().flatten().is_some() {
@@ -278,6 +270,8 @@ impl PtySession {
         }
         unix_pty::signal_process_group(self.pgid, libc::SIGHUP);
         unix_pty::signal_process_group(self.pgid, libc::SIGTERM);
+        // A stopped process receives the others only once it continues.
+        unix_pty::signal_process_group(self.pgid, libc::SIGCONT);
     }
 }
 
