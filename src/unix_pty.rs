@@ -6,6 +6,7 @@ use crate::PtySize;
 use rustix::{
     fd::{AsFd, AsRawFd, OwnedFd},
     fs::{Mode, OFlags, open},
+    process::{Pid, WaitOptions, waitpid},
     pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
     termios::{Winsize, tcgetpgrp, tcsetwinsize},
 };
@@ -15,6 +16,7 @@ use std::{
     os::unix::process::CommandExt,
     path::PathBuf,
     process::{Child, Command, Stdio},
+    thread,
 };
 
 /// Allocate a paired PTY controller (`master`) and peer (`slave`) file descriptor
@@ -65,6 +67,22 @@ pub(crate) fn signal_process_group(pgid: i32, sig: i32) {
     unsafe {
         let _ = libc::kill(-pgid, sig);
     }
+}
+
+/// Collect the exit status of an abandoned child, whenever it exits.
+pub(crate) fn reap_in_background(pid: u32) {
+    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return;
+    };
+    // Without a thread the child stays a zombie until this process exits.
+    let _ = thread::Builder::new()
+        .name("bd-pty-reaper".into())
+        .spawn(move || {
+            while matches!(
+                waitpid(Some(pid), WaitOptions::empty()),
+                Err(rustix::io::Errno::INTR)
+            ) {}
+        });
 }
 
 /// Spawn `cmd` wired to `slave` as its controlling terminal in a fresh session (`setsid`).

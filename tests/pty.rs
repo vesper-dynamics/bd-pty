@@ -1,8 +1,10 @@
 //! Real Unix PTY integration tests: shell I/O, resize/SIGWINCH, Ctrl+C,
 //! working directory inheritance, exit status, and clean teardown.
-use bd_pty::{PtySession, PtySize, SessionConfig, ShellProfile};
+use bd_pty::{Error, PtyConfig, PtySession, PtySize, ShellProfile};
 use std::{
     ffi::OsString,
+    io::Read,
+    path::Path,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -46,7 +48,7 @@ fn collect_until(rx: &mpsc::Receiver<Vec<u8>>, needle: &str, timeout: Duration) 
 #[test]
 fn shell_io_cwd_and_clean_exit_code() {
     let dir = std::env::temp_dir();
-    let cfg = SessionConfig {
+    let cfg = PtyConfig {
         shell: ShellProfile::Command {
             program: OsString::from("/bin/sh"),
             args: vec![
@@ -54,7 +56,7 @@ fn shell_io_cwd_and_clean_exit_code() {
                 OsString::from("printf 'EMBER_OK '; pwd; exit 7"),
             ],
         },
-        cwd: Some(dir.clone()),
+        working_directory: Some(dir.clone()),
         size: PtySize {
             cols: 92,
             rows: 30,
@@ -81,7 +83,7 @@ fn shell_io_cwd_and_clean_exit_code() {
 
 #[test]
 fn resize_updates_tty_dimensions_and_ctrl_c_interrupts_command() {
-    let cfg = SessionConfig {
+    let cfg = PtyConfig {
         shell: ShellProfile::Command {
             program: OsString::from("/bin/sh"),
             args: vec![],
@@ -121,4 +123,44 @@ fn resize_updates_tty_dimensions_and_ctrl_c_interrupts_command() {
         after.contains("AFTER_SIGINT"),
         "Ctrl+C did not recover shell: {after:?}"
     );
+}
+
+fn command(program: &str, args: &[&str]) -> PtyConfig {
+    PtyConfig {
+        shell: ShellProfile::Command {
+            program: program.into(),
+            args: args.iter().map(OsString::from).collect(),
+        },
+        ..Default::default()
+    }
+}
+
+#[test]
+fn dropping_a_live_session_reaps_its_child() {
+    let (session, _reader) = PtySession::spawn(command("/bin/sleep", &["30"])).unwrap();
+    let process = format!("/proc/{}", session.pid());
+    assert!(Path::new(&process).exists());
+    let started = Instant::now();
+    drop(session);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "drop must not wait for the child"
+    );
+    // A zombie keeps its /proc entry until someone waits for it.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Path::new(&process).exists() {
+        assert!(Instant::now() < deadline, "child was not reaped");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn failed_starts_name_the_program() {
+    let missing = PtySession::spawn(command("/nonexistent/shell", &[]));
+    assert!(matches!(
+        missing.err(),
+        Some(Error::NotFound { program }) if program == Path::new("/nonexistent/shell")
+    ));
+    let denied = PtySession::spawn(command("/etc/passwd", &[]));
+    assert!(matches!(denied.err(), Some(Error::Denied { .. })));
 }

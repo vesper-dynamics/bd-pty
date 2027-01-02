@@ -17,7 +17,7 @@ pub enum ShellProfile {
     Bash,
     /// Launch `zsh` from PATH or standard Unix locations.
     Zsh,
-    /// Launch Baby Dragon's optional `weft` shell when installed or in sibling dev builds.
+    /// Launch Baby Dragon's optional `weft` shell from PATH or standard Unix locations.
     Weft,
     /// Launch an explicit literal program and argument vector (no implicit shell).
     Command {
@@ -30,13 +30,13 @@ pub enum ShellProfile {
 
 /// Resolved executable path and literal argv for a [`ShellProfile`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResolvedCommand {
+pub(crate) struct ResolvedCommand {
     /// Executable path or command name.
-    pub program: PathBuf,
+    pub(crate) program: PathBuf,
     /// Literal arguments passed to the child process.
-    pub args: Vec<OsString>,
+    pub(crate) args: Vec<OsString>,
     /// Human-readable label for UI display.
-    pub label: String,
+    pub(crate) label: String,
 }
 
 impl ShellProfile {
@@ -53,7 +53,7 @@ impl ShellProfile {
     }
 
     /// Resolve this profile to a concrete executable and literal argument list.
-    pub fn resolve(&self) -> ResolvedCommand {
+    pub(crate) fn resolve(&self) -> ResolvedCommand {
         match self {
             Self::Default => {
                 let shell = env::var_os("SHELL")
